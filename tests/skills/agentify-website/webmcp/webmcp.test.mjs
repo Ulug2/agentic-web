@@ -269,3 +269,45 @@ test("a second call to a running write runs nothing", async () => {
   assert.deepEqual(JSON.parse(text(await first)), { ok: true });
   assert.equal(calls.length, 1);
 });
+
+test("a call cancelled while the dialog is open runs nothing, even when confirmed", async () => {
+  let release;
+  let given;
+  const gate = new Promise((resolve) => (release = resolve));
+  await SiteWebMCP.register({ confirm: async (items, options) => { given = options.signal; await gate; return true; } });
+  const agent = new AbortController();
+  const call = mc.tools.get("place_order").execute({ name: "Sam" }, { signal: agent.signal });
+  agent.abort();
+  release();
+  const r = await call;
+  assert.equal(r.isError, true);
+  assert.match(text(r), /^Nothing ran: the call was cancelled/);
+  assert.equal(given, agent.signal);
+  assert.equal(calls.length, 0);
+});
+
+test("a call cancelled before it starts asks and runs nothing", async () => {
+  let asked = 0;
+  await SiteWebMCP.register({ confirm: async () => (asked++, true) });
+  for (const [name, args] of [["place_order", { name: "Sam" }], ["add_to_cart", { id: "margherita" }]]) {
+    const r = await mc.tools.get(name).execute(args, { signal: AbortSignal.abort() });
+    assert.match(text(r), /^Nothing ran: the call was cancelled/);
+  }
+  assert.equal(asked, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("cancelling a running call aborts the action's signal", async () => {
+  let release;
+  slow.promise = new Promise((resolve) => (release = resolve));
+  await SiteWebMCP.register();
+  const agent = new AbortController();
+  const call = mc.tools.get("slow_write").execute({}, { signal: agent.signal });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const [[, context]] = calls;
+  assert.equal(context.signal.aborted, false);
+  agent.abort();
+  assert.equal(context.signal.aborted, true);
+  release({ ok: true });
+  await call;
+});

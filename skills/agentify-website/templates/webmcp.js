@@ -21,7 +21,8 @@
 // Arguments are checked against each action's inputSchema with the runtime's validator
 // before execute runs, and a refusal or a thrown error is returned as a tool error.
 // execute gets {requestId, signal} and the action's timeoutMs, as in the runtime. A write or
-// irreversible action runs one call at a time; reads may overlap.
+// irreversible action runs one call at a time; reads may overlap. A call the agent has
+// cancelled never starts, even if the visitor confirms it afterwards.
 //
 // Load it from site.js after the runtime boots (see references/webmcp.md):
 //   import { SiteWebMCP } from "./webmcp.js";
@@ -114,9 +115,10 @@ export class SiteWebMCP {
    * :param definition: The site's action definition.
    * :param input: The browser agent's arguments.
    * :param confirm: The page's confirmation function, or null.
+   * :param cancelled: The browser's AbortSignal for this call, when it gives one.
    * :return: The tool content.
    */
-  static async run(definition, input, confirm) {
+  static async run(definition, input, confirm, cancelled) {
     // Only a missing input means no arguments; anything else is checked as given.
     const args = input ?? {};
     try {
@@ -126,14 +128,14 @@ export class SiteWebMCP {
     }
     // Overlapping reads are harmless, and an agent may look up several things at once.
     if (definition.effect === "read") {
-      return SiteWebMCP.confirmAndExecute(definition, args, confirm);
+      return SiteWebMCP.confirmAndExecute(definition, args, confirm, cancelled);
     }
     if (SiteWebMCP.busy.has(definition.name)) {
       return SiteWebMCP.content(`Nothing ran: ${definition.name} is already running. Wait for its result.`, true);
     }
     SiteWebMCP.busy.add(definition.name);
     try {
-      return await SiteWebMCP.confirmAndExecute(definition, args, confirm);
+      return await SiteWebMCP.confirmAndExecute(definition, args, confirm, cancelled);
     } finally {
       SiteWebMCP.busy.delete(definition.name);
     }
@@ -144,15 +146,17 @@ export class SiteWebMCP {
    *
    * :param definition: The site's action definition.
    * :param args: The validated arguments.
-   * :param confirm: The page's confirmation function, or null.
+   * :param confirm: The page's confirmation function, or null. It also gets {signal}, so
+   *   it can close its dialog when the agent cancels.
+   * :param cancelled: The browser's AbortSignal for this call, when it gives one.
    * :return: The tool content.
    */
-  static async confirmAndExecute(definition, args, confirm) {
-    if (definition.effect === "irreversible") {
+  static async confirmAndExecute(definition, args, confirm, cancelled) {
+    if (definition.effect === "irreversible" && !cancelled?.aborted) {
       const item = { action: definition.name, origin: globalThis.location?.origin || "", effect: definition.effect, arguments: args };
       let confirmed = false;
       try {
-        confirmed = await confirm([item]);
+        confirmed = await confirm([item], { signal: cancelled });
       } catch (error) {
         return SiteWebMCP.content(`Nothing ran: ${error.message}`, true);
       }
@@ -160,12 +164,17 @@ export class SiteWebMCP {
         return SiteWebMCP.content("Nothing ran: the visitor declined on the page.", true);
       }
     }
+    // The agent may have cancelled while the dialog was open.
+    if (cancelled?.aborted) {
+      return SiteWebMCP.content("Nothing ran: the call was cancelled.", true);
+    }
     const controller = new AbortController();
+    const signal = cancelled ? AbortSignal.any([controller.signal, cancelled]) : controller.signal;
     const requestId = `webmcp:${globalThis.crypto?.randomUUID?.() || Date.now()}`;
     let timer;
     try {
       const result = await Promise.race([
-        Promise.resolve().then(() => definition.execute(args, { requestId, signal: controller.signal })),
+        Promise.resolve().then(() => definition.execute(args, { requestId, signal })),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             controller.abort();
@@ -202,7 +211,7 @@ export class SiteWebMCP {
       description: definition.description,
       inputSchema: definition.inputSchema || { type: "object", properties: {} },
       annotations,
-      execute: (input) => SiteWebMCP.run(definition, input, confirm),
+      execute: (input, options) => SiteWebMCP.run(definition, input, confirm, options?.signal),
     };
   }
 

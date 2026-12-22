@@ -33,6 +33,12 @@ signal aborts after the action's `timeoutMs`, and the timeout is reported as an 
 outcome. A second call to a write or irreversible action that is still running is refused, so
 two dialogs never open for one action. Reads may overlap.
 
+When the agent cancels a call, the browser aborts the call's signal. A cancelled call never
+starts, even if the visitor confirms it afterwards, and one already running gets the abort
+through its own `signal`. The confirm function gets `{signal}` as its second argument, so it
+can close its dialog when the call is cancelled. A dialog that ignores it stays open until
+the visitor answers, and then nothing runs.
+
 Only local-only actions listed in the manifest's `actions.agentTools` are offered, as to the
 site's own assistant: actions with `availability: "bridge"` belong to partner sites, and
 `top-level` ones run only in the site's own window. `register()` reads the list from
