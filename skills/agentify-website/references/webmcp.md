@@ -76,19 +76,30 @@ missing.
 
 ## Check it
 
-The tests in `tests/skills/agentify-website/webmcp/` use a stand-in `modelContext`. To check
-the real API, start Chromium 153 or newer with `--enable-features=WebMCPTesting` (or turn on
-`chrome://flags/#enable-webmcp-testing`), open the site, and run in the console:
+The tests in `tests/skills/agentify-website/webmcp/` use stand-ins for the browser's API. To
+check the real one, start Chrome with `--enable-features=WebMCP` (`WebMCPTesting` in
+Chromium 153), open the site, and run in the console:
 
 ```js
 const tools = await document.modelContext.getTools();
 tools.map((t) => t.name);
 const add = tools.find((t) => t.name === "add_to_cart");
-await document.modelContext.executeTool(add, JSON.stringify({ id: "margherita", quantity: 1 }));
+await add.execute({ id: "margherita", quantity: 1 });
 ```
 
-`executeTool` takes the registered tool and its arguments as a JSON string. A read or write
-returns its result at once; an irreversible action opens the site's dialog first, and
-returns "Nothing ran" when the visitor declines. In Chromium 153, `getTools()` keeps
-`readOnlyHint` but drops `consequentialHint`, so the page's own dialog is what protects an
-irreversible action.
+`getTools()` returns the registered tools, and the spec runs one with its own `execute()`,
+which takes the arguments as an object and resolves to the result as a JSON string. Chrome 159
+does not have `execute()` yet. There, replace the last line with:
+
+```js
+await document.modelContext.executeTool(add, { id: "margherita", quantity: 1 });
+```
+
+Chromium 153 took the arguments as a JSON string instead:
+`executeTool(add, JSON.stringify({ id: "margherita", quantity: 1 }))`.
+
+A read or write returns its result at once; an irreversible action opens the site's dialog
+first, and returns "Nothing ran" when the visitor declines. To check cancelling, pass
+`{ signal }` from an `AbortController` as the last argument, abort it while the dialog is
+open, then confirm: nothing runs. In Chromium 153, `getTools()` keeps `readOnlyHint` but
+drops `consequentialHint`, so the page's own dialog is what protects an irreversible action.
