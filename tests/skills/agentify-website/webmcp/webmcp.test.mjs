@@ -39,6 +39,9 @@ export function registerActions(actions) {
   actions.register({ name: "slow_lookup", description: "Waits for the server.", effect: "read", timeoutMs: 100,
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     execute: (a, context) => { calls.push(["slow", context]); return slow.promise; } });
+  actions.register({ name: "slow_write", description: "Saves on the server.", effect: "write",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    execute: (a, context) => { calls.push(["slow_write", context]); return slow.promise; } });
 }
 export const slow = { promise: new Promise(() => {}) };
 `);
@@ -81,7 +84,7 @@ beforeEach(() => {
   setNavigator({ modelContext: mc });
   delete globalThis.toolManager;
   slow.promise = new Promise(() => {});
-  manifest = { actions: { agentTools: ["get_menu", "add_to_cart", "place_order", "partner_read", "clear_cart", "top_only", "save_card", "slow_lookup"] } };
+  manifest = { actions: { agentTools: ["get_menu", "add_to_cart", "place_order", "partner_read", "clear_cart", "top_only", "save_card", "slow_lookup", "slow_write"] } };
   globalThis.fetch = async (url) => {
     assert.equal(String(url), pathToFileURL(join(realpathSync(site), "agent-manifest.json")).href);
     return manifest ? Response.json(manifest) : new Response("", { status: 404 });
@@ -98,7 +101,7 @@ test("without modelContext nothing is registered", async () => {
 });
 
 test("reads and writes are offered; bridge-only and unconfirmable actions are not", async () => {
-  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
+  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup", "slow_write"]);
   assert.equal(mc.tools.get("get_menu").annotations.readOnlyHint, true);
   assert.equal(mc.tools.get("add_to_cart").annotations.readOnlyHint, undefined);
 });
@@ -145,14 +148,14 @@ test("a site refusal is a tool error, and a confirm that throws runs nothing", a
 test("provideContext is used when registerTool is missing", async () => {
   let provided = null;
   setNavigator({ modelContext: { provideContext: (ctx) => (provided = ctx) } });
-  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
-  assert.equal(provided.tools.length, 3);
+  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup", "slow_write"]);
+  assert.equal(provided.tools.length, 4);
 });
 
 test("window.toolManager gets the spec's shape and wins over modelContext", async () => {
   const tm = new FakeToolManager();
   globalThis.toolManager = tm;
-  assert.deepEqual(await SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
+  assert.deepEqual(await SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup", "slow_write"]);
   assert.equal(mc.tools.size, 0);
   const order = tm.tools.get("place_order");
   assert.equal(order.naturalLanguageProperties.description, "Place the order.");
@@ -176,7 +179,7 @@ test("registering again withdraws the first set instead of clashing", async () =
   } finally {
     console.warn = warn;
   }
-  assert.deepEqual([...tm.tools.keys()], ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
+  assert.deepEqual([...tm.tools.keys()], ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup", "slow_write"]);
   assert.equal(warnings.length, 0);
 });
 
@@ -239,4 +242,30 @@ test("without a readable manifest nothing is offered", async () => {
     console.warn = warn;
   }
   assert.equal(mc.tools.size, 0);
+});
+
+test("two calls to a read run at the same time", async () => {
+  let release;
+  slow.promise = new Promise((resolve) => (release = resolve));
+  await SiteWebMCP.register();
+  const both = [mc.tools.get("slow_lookup").execute({}), mc.tools.get("slow_lookup").execute({})];
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.length, 2);
+  release({ ok: true });
+  for (const r of await Promise.all(both)) {
+    assert.deepEqual(JSON.parse(text(r)), { ok: true });
+  }
+});
+
+test("a second call to a running write runs nothing", async () => {
+  let release;
+  slow.promise = new Promise((resolve) => (release = resolve));
+  await SiteWebMCP.register();
+  const first = mc.tools.get("slow_write").execute({});
+  const second = await mc.tools.get("slow_write").execute({});
+  assert.equal(second.isError, true);
+  assert.match(text(second), /already running/);
+  release({ ok: true });
+  assert.deepEqual(JSON.parse(text(await first)), { ok: true });
+  assert.equal(calls.length, 1);
 });

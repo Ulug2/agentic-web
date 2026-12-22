@@ -30,8 +30,8 @@ runtime's validator before `execute` runs. A refusal (`ok: false`) or a validati
 returned as a tool error, and a throw after `execute` started is reported as an unknown
 outcome, as the runtime does. As in the runtime, `execute` gets `{requestId, signal}`, the
 signal aborts after the action's `timeoutMs`, and the timeout is reported as an unknown
-outcome. A second call to an action that is still running is refused, so two dialogs never
-open for one action.
+outcome. A second call to a write or irreversible action that is still running is refused, so
+two dialogs never open for one action. Reads may overlap.
 
 Only local-only actions listed in the manifest's `actions.agentTools` are offered, as to the
 site's own assistant: actions with `availability: "bridge"` belong to partner sites, and

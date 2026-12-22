@@ -20,8 +20,8 @@
 // write sly_data, whose private values must not reach the browser's agent.
 // Arguments are checked against each action's inputSchema with the runtime's validator
 // before execute runs, and a refusal or a thrown error is returned as a tool error.
-// execute gets {requestId, signal} and the action's timeoutMs, as in the runtime, and an
-// action runs one call at a time.
+// execute gets {requestId, signal} and the action's timeoutMs, as in the runtime. A write or
+// irreversible action runs one call at a time; reads may overlap.
 //
 // Load it from site.js after the runtime boots (see references/webmcp.md):
 //   import { SiteWebMCP } from "./webmcp.js";
@@ -46,7 +46,7 @@ const CONTENT_SCHEMA = {
  * Registers the site's actions with WebMCP when the browser has it.
  */
 export class SiteWebMCP {
-  // Names of the actions running now, so a second call waits for the first.
+  // Names of the writes and irreversible actions running now: a second call is refused.
   static busy = new Set();
   // The spec API's registration, aborted to withdraw the tools.
   static registration = null;
@@ -123,6 +123,10 @@ export class SiteWebMCP {
       validateData(definition.inputSchema || { type: "object" }, args);
     } catch (error) {
       return SiteWebMCP.content(`Nothing ran: ${error.message}`, true);
+    }
+    // Overlapping reads are harmless, and an agent may look up several things at once.
+    if (definition.effect === "read") {
+      return SiteWebMCP.confirmAndExecute(definition, args, confirm);
     }
     if (SiteWebMCP.busy.has(definition.name)) {
       return SiteWebMCP.content(`Nothing ran: ${definition.name} is already running. Wait for its result.`, true);
