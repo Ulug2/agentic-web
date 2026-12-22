@@ -1,7 +1,7 @@
 # WebMCP (optional)
 
 WebMCP is a draft browser API from the W3C Web Machine Learning Community Group. A page
-registers functions with `modelContext.registerTool()`, and an agent in the browser can
+registers functions with `window.toolManager.registerTool()`, and an agent in the browser can
 call them: an agent built into the browser, or a browser extension that acts for the
 visitor. The site's actions already have WebMCP's shape (name, description, input schema,
 code), so registering them lets the visitor's own agent use the site's functions instead
@@ -9,7 +9,7 @@ of clicking through the page.
 
 Only Chromium browsers have it, as origin trials, and no browser turns it on by default.
 Firefox has no position yet, and WebKit opposes it. So this step is off by default, and the
-site must work as before where `modelContext` is missing. Ask the site owner before you add
+site must work as before where the API is missing. Ask the site owner before you add
 it.
 
 ## What it does
@@ -28,12 +28,22 @@ irreversible action asks on the page itself. Without a confirm function, irrever
 actions are not offered. Arguments are checked against each action's `inputSchema` with the
 runtime's validator before `execute` runs. A refusal (`ok: false`) or a validation error is
 returned as a tool error, and a throw after `execute` started is reported as an unknown
-outcome, as the runtime does. Actions with `availability: "bridge"` are left out: they
-belong to partner sites.
+outcome, as the runtime does. As in the runtime, `execute` gets `{requestId, signal}`, the
+signal aborts after the action's `timeoutMs`, and the timeout is reported as an unknown
+outcome. A second call to an action that is still running is refused, so two dialogs never
+open for one action.
 
-The draft spec and Chromium 153 name the object `document.modelContext`; earlier trial
-notes used `navigator.modelContext`. The template uses whichever exists, and `provideContext()` when
-`registerTool()` is missing.
+Only local-only actions are offered, as to the site's own assistant: actions with
+`availability: "bridge"` belong to partner sites, and `top-level` ones run only in the
+site's own window. Actions that read or write `sly_data` are left out too, so private
+values never reach the browser's agent.
+
+The spec registers tools with `window.toolManager.registerTool()`, each with its
+description, schemas and hints under `naturalLanguageProperties` and a required
+`outputSchema`. Chromium 153 and 158 used `document.modelContext`, and earlier trial notes
+`navigator.modelContext`. The template uses `window.toolManager` when it exists, and
+otherwise whichever `modelContext` exists, with `provideContext()` when `registerTool()` is
+missing.
 
 ## Add it
 

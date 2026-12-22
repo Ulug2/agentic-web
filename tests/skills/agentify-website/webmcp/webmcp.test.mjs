@@ -29,10 +29,21 @@ export function registerActions(actions) {
     execute: (a) => { calls.push(["order", a]); return { ok: true, order: "A1" }; } });
   actions.register({ name: "partner_read", description: "Bridge only.", effect: "read", availability: "bridge",
     inputSchema: { type: "object" }, execute: () => ({}) });
+  actions.register({ name: "clear_cart", description: "Empty the cart.", effect: "irreversible",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    execute: () => { calls.push(["clear"]); return { ok: true }; } });
+  actions.register({ name: "top_only", description: "Top-level only.", effect: "read", availability: "top-level",
+    inputSchema: { type: "object" }, execute: () => ({}) });
+  actions.register({ name: "save_card", description: "Uses sly_data.", effect: "write", slyData: { reads: ["card"] },
+    inputSchema: { type: "object" }, execute: () => ({}) });
+  actions.register({ name: "slow_lookup", description: "Waits for the server.", effect: "read", timeoutMs: 100,
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    execute: (a, context) => { calls.push(["slow", context]); return slow.promise; } });
 }
+export const slow = { promise: new Promise(() => {}) };
 `);
 const { SiteWebMCP } = await import(pathToFileURL(join(site, "webmcp.js")).href);
-const { calls } = await import(pathToFileURL(join(site, "site-actions.js")).href);
+const { calls, slow } = await import(pathToFileURL(join(site, "site-actions.js")).href);
 
 /** A stand-in for the browser's modelContext. */
 class FakeModelContext {
@@ -47,10 +58,27 @@ class FakeModelContext {
 /** Replace Node's read-only navigator with a stand-in. */
 const setNavigator = (value) => Object.defineProperty(globalThis, "navigator", { value, configurable: true, writable: true });
 
+/** A stand-in for the spec's window.toolManager, which honours the registration signal. */
+class FakeToolManager {
+  constructor() {
+    this.tools = new Map();
+  }
+  registerTool(tool, options = {}) {
+    if (this.tools.has(tool.name)) {
+      return Promise.reject(new DOMException("duplicate name", "InvalidStateError"));
+    }
+    this.tools.set(tool.name, tool);
+    options.signal?.addEventListener("abort", () => this.tools.delete(tool.name));
+    return Promise.resolve();
+  }
+}
+
 let mc;
 beforeEach(() => {
   mc = new FakeModelContext();
   setNavigator({ modelContext: mc });
+  delete globalThis.toolManager;
+  slow.promise = new Promise(() => {});
   globalThis.location = { origin: "https://pizza.example" };
   calls.length = 0;
 });
@@ -63,7 +91,7 @@ test("without modelContext nothing is registered", () => {
 });
 
 test("reads and writes are offered; bridge-only and unconfirmable actions are not", () => {
-  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart"]);
+  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
   assert.equal(mc.tools.get("get_menu").annotations.readOnlyHint, true);
   assert.equal(mc.tools.get("add_to_cart").annotations.readOnlyHint, undefined);
 });
@@ -110,6 +138,80 @@ test("a site refusal is a tool error, and a confirm that throws runs nothing", a
 test("provideContext is used when registerTool is missing", () => {
   let provided = null;
   setNavigator({ modelContext: { provideContext: (ctx) => (provided = ctx) } });
-  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart"]);
-  assert.equal(provided.tools.length, 2);
+  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
+  assert.equal(provided.tools.length, 3);
+});
+
+test("window.toolManager gets the spec's shape and wins over modelContext", async () => {
+  const tm = new FakeToolManager();
+  globalThis.toolManager = tm;
+  assert.deepEqual(SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
+  assert.equal(mc.tools.size, 0);
+  const order = tm.tools.get("place_order");
+  assert.equal(order.naturalLanguageProperties.description, "Place the order.");
+  assert.deepEqual(order.naturalLanguageProperties.annotations, { consequentialHint: true });
+  assert.deepEqual(order.naturalLanguageProperties.outputSchema.required, ["content"]);
+  assert.equal(order.inputSchema, undefined);
+  const r = await order.execute({ name: "Sam" });
+  assert.deepEqual(JSON.parse(text(r)), { ok: true, order: "A1" });
+});
+
+test("registering again withdraws the first set instead of clashing", async () => {
+  const tm = new FakeToolManager();
+  globalThis.toolManager = tm;
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    SiteWebMCP.register();
+    SiteWebMCP.register({ confirm: async () => true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual([...tm.tools.keys()], ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
+  assert.equal(warnings.length, 0);
+});
+
+test("input that is not an object is rejected, not run as {}", async () => {
+  const asked = [];
+  SiteWebMCP.register({ confirm: async (items) => (asked.push(items), true) });
+  for (const input of ["anything", 42]) {
+    const r = await mc.tools.get("clear_cart").execute(input);
+    assert.equal(r.isError, true);
+    assert.match(text(r), /^Nothing ran/);
+  }
+  assert.equal(asked.length, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("top-level and sly_data actions are not offered", () => {
+  SiteWebMCP.register({ confirm: async () => true });
+  assert.equal(mc.tools.has("top_only"), false);
+  assert.equal(mc.tools.has("save_card"), false);
+  assert.equal(mc.tools.has("partner_read"), false);
+});
+
+test("a second call to a running action runs nothing", async () => {
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  SiteWebMCP.register({ confirm: async () => (await gate, true) });
+  const first = mc.tools.get("place_order").execute({ name: "Sam" });
+  const second = await mc.tools.get("place_order").execute({ name: "Kim" });
+  assert.equal(second.isError, true);
+  assert.match(text(second), /already running/);
+  release();
+  assert.deepEqual(JSON.parse(text(await first)), { ok: true, order: "A1" });
+  assert.deepEqual(calls, [["order", { name: "Sam" }]]);
+});
+
+test("execute gets a request id and signal, and a timeout is an unknown outcome", async () => {
+  SiteWebMCP.register();
+  const r = await mc.tools.get("slow_lookup").execute({});
+  assert.equal(r.isError, true);
+  assert.match(text(r), /^Unknown outcome: the action timed out/);
+  const [[name, context]] = calls;
+  assert.equal(name, "slow");
+  assert.match(context.requestId, /^webmcp:/);
+  assert.equal(context.signal.aborted, true);
 });

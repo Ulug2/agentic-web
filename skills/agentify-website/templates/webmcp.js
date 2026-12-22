@@ -1,10 +1,11 @@
 // Optional: offers this site's actions to the visitor's own browser agent through WebMCP.
 //
 // WebMCP is a draft browser API (W3C Web Machine Learning Community Group). A page
-// registers tools with modelContext.registerTool(), and an agent built into the browser,
+// registers tools with window.toolManager.registerTool() (document.modelContext or
+// navigator.modelContext in earlier Chromium builds), and an agent built into the browser,
 // or a browser extension, can call them instead of clicking through the page. Only
 // Chromium browsers have it, behind origin trials, so this file does nothing where
-// modelContext is missing, and the site and its own assistant work as before.
+// the API is missing, and the site and its own assistant work as before.
 //
 // It registers the same actions site-actions.js gives the site's assistant, with the same
 // names, descriptions, schemas and code. The runtime's rules carry over:
@@ -14,8 +15,13 @@
 //     in this page's own dialog. WebMCP leaves confirmation to the calling agent, which
 //     this site cannot trust, so the page asks itself. Without a confirm function they are
 //     not offered at all.
+// Only local-only actions are offered, as to the site's own assistant: bridge and
+// top-level actions are not, nor actions that read or write sly_data, whose private
+// values must not reach the browser's agent.
 // Arguments are checked against each action's inputSchema with the runtime's validator
 // before execute runs, and a refusal or a thrown error is returned as a tool error.
+// execute gets {requestId, signal} and the action's timeoutMs, as in the runtime, and an
+// action runs one call at a time.
 //
 // Load it from site.js after the runtime boots (see references/webmcp.md):
 //   import { SiteWebMCP } from "./webmcp.js";
@@ -23,18 +29,41 @@
 import { registerActions } from "./site-actions.js";
 import { validateData } from "./runtime/actions.js";
 
+// The tool content every call returns, as the spec's outputSchema.
+const CONTENT_SCHEMA = {
+  type: "object",
+  properties: {
+    content: {
+      type: "array",
+      items: { type: "object", properties: { type: { const: "text" }, text: { type: "string" } }, required: ["type", "text"] },
+    },
+    isError: { type: "boolean" },
+  },
+  required: ["content"],
+};
+
 /**
  * Registers the site's actions with WebMCP when the browser has it.
  */
 export class SiteWebMCP {
+  // Names of the actions running now, so a second call waits for the first.
+  static busy = new Set();
+  // The spec API's registration, aborted to withdraw the tools.
+  static registration = null;
+
   /**
-   * The modelContext object: the draft spec's document.modelContext, or the
-   * navigator.modelContext that Chrome's trial builds use.
+   * The registration API: the spec's window.toolManager, or the document.modelContext and
+   * navigator.modelContext that earlier Chromium builds use.
    *
-   * :return: The object, or null when the browser has no WebMCP.
+   * :return: {api, spec}, or null when the browser has no WebMCP.
    */
   static context() {
-    return globalThis.document?.modelContext || globalThis.navigator?.modelContext || null;
+    const manager = globalThis.toolManager;
+    if (manager && typeof manager.registerTool === "function") {
+      return { api: manager, spec: true };
+    }
+    const legacy = globalThis.document?.modelContext || globalThis.navigator?.modelContext;
+    return legacy ? { api: legacy, spec: false } : null;
   }
 
   /**
@@ -45,8 +74,9 @@ export class SiteWebMCP {
   static definitions() {
     const definitions = [];
     registerActions({ register: (definition) => definitions.push(definition) });
-    // A bridge-only action belongs to partner sites, not to this page.
-    return definitions.filter((d) => d.availability !== "bridge");
+    // As for the site's own assistant: local-only actions, and none that carry sly_data.
+    return definitions.filter((d) => (d.availability ?? "local-only") === "local-only"
+      && !d.slyData?.reads?.length && !d.slyData?.writes?.length);
   }
 
   /**
@@ -70,12 +100,33 @@ export class SiteWebMCP {
    * :return: The tool content.
    */
   static async run(definition, input, confirm) {
-    const args = input && typeof input === "object" ? input : {};
+    // Only a missing input means no arguments; anything else is checked as given.
+    const args = input ?? {};
     try {
       validateData(definition.inputSchema || { type: "object" }, args);
     } catch (error) {
       return SiteWebMCP.content(`Nothing ran: ${error.message}`, true);
     }
+    if (SiteWebMCP.busy.has(definition.name)) {
+      return SiteWebMCP.content(`Nothing ran: ${definition.name} is already running. Wait for its result.`, true);
+    }
+    SiteWebMCP.busy.add(definition.name);
+    try {
+      return await SiteWebMCP.confirmAndExecute(definition, args, confirm);
+    } finally {
+      SiteWebMCP.busy.delete(definition.name);
+    }
+  }
+
+  /**
+   * Confirm an irreversible action, then execute it with the runtime's context and timeout.
+   *
+   * :param definition: The site's action definition.
+   * :param args: The validated arguments.
+   * :param confirm: The page's confirmation function, or null.
+   * :return: The tool content.
+   */
+  static async confirmAndExecute(definition, args, confirm) {
     if (definition.effect === "irreversible") {
       const item = { action: definition.name, origin: globalThis.location?.origin || "", effect: definition.effect, arguments: args };
       let confirmed = false;
@@ -88,12 +139,25 @@ export class SiteWebMCP {
         return SiteWebMCP.content("Nothing ran: the visitor declined on the page.", true);
       }
     }
+    const controller = new AbortController();
+    const requestId = `webmcp:${globalThis.crypto?.randomUUID?.() || Date.now()}`;
+    let timer;
     try {
-      const result = await definition.execute(args);
+      const result = await Promise.race([
+        Promise.resolve().then(() => definition.execute(args, { requestId, signal: controller.signal })),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error("the action timed out"));
+          }, definition.timeoutMs ?? 180000);
+        }),
+      ]);
       return SiteWebMCP.content(result, Boolean(result && result.ok === false));
     } catch (error) {
       // As in the runtime: a thrown error after execute started is an unknown outcome.
       return SiteWebMCP.content(`Unknown outcome: ${error.message}. Ask the visitor to check the page before trying again.`, true);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -129,15 +193,26 @@ export class SiteWebMCP {
    * :return: The names registered, or [] when the browser has no WebMCP.
    */
   static register({ confirm = null } = {}) {
-    const mc = SiteWebMCP.context();
-    if (!mc) {
+    const found = SiteWebMCP.context();
+    if (!found) {
       return [];
     }
+    const mc = found.api;
     const tools = SiteWebMCP.definitions()
       .filter((d) => d.effect !== "irreversible" || typeof confirm === "function")
       .map((d) => SiteWebMCP.tool(d, confirm));
     try {
-      if (typeof mc.registerTool === "function") {
+      if (found.spec) {
+        // A second register() withdraws the first set, so names do not clash.
+        SiteWebMCP.registration?.abort();
+        SiteWebMCP.registration = new AbortController();
+        for (const tool of tools) {
+          const { name, execute, ...naturalLanguageProperties } = tool;
+          naturalLanguageProperties.outputSchema = CONTENT_SCHEMA;
+          Promise.resolve(mc.registerTool({ name, naturalLanguageProperties, execute }, { signal: SiteWebMCP.registration.signal }))
+            .catch((error) => console.warn(`WebMCP did not register ${name}`, error));
+        }
+      } else if (typeof mc.registerTool === "function") {
         for (const tool of tools) {
           mc.registerTool(tool);
         }
