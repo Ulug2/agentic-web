@@ -33,9 +33,11 @@ signal aborts after the action's `timeoutMs`, and the timeout is reported as an 
 outcome. A second call to an action that is still running is refused, so two dialogs never
 open for one action.
 
-Only local-only actions are offered, as to the site's own assistant: actions with
-`availability: "bridge"` belong to partner sites, and `top-level` ones run only in the
-site's own window. Actions that read or write `sly_data` are left out too, so private
+Only local-only actions listed in the manifest's `actions.agentTools` are offered, as to the
+site's own assistant: actions with `availability: "bridge"` belong to partner sites, and
+`top-level` ones run only in the site's own window. `register()` reads the list from
+`agent-manifest.json`, so it returns a promise, and it offers nothing when the manifest
+cannot be read. Actions that read or write `sly_data` are left out too, so private
 values never reach the browser's agent.
 
 The spec registers tools with `window.toolManager.registerTool()`, each with its

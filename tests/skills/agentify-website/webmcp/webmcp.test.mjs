@@ -3,7 +3,7 @@
 //   node --test tests/skills/agentify-website/webmcp/webmcp.test.mjs
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, cpSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, realpathSync, cpSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -74,37 +74,44 @@ class FakeToolManager {
 }
 
 let mc;
+/** The site's agent-manifest.json, or null when it is missing. */
+let manifest;
 beforeEach(() => {
   mc = new FakeModelContext();
   setNavigator({ modelContext: mc });
   delete globalThis.toolManager;
   slow.promise = new Promise(() => {});
+  manifest = { actions: { agentTools: ["get_menu", "add_to_cart", "place_order", "partner_read", "clear_cart", "top_only", "save_card", "slow_lookup"] } };
+  globalThis.fetch = async (url) => {
+    assert.equal(String(url), pathToFileURL(join(realpathSync(site), "agent-manifest.json")).href);
+    return manifest ? Response.json(manifest) : new Response("", { status: 404 });
+  };
   globalThis.location = { origin: "https://pizza.example" };
   calls.length = 0;
 });
 
 const text = (r) => r.content[0].text;
 
-test("without modelContext nothing is registered", () => {
+test("without modelContext nothing is registered", async () => {
   setNavigator({});
-  assert.deepEqual(SiteWebMCP.register(), []);
+  assert.deepEqual(await SiteWebMCP.register(), []);
 });
 
-test("reads and writes are offered; bridge-only and unconfirmable actions are not", () => {
-  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
+test("reads and writes are offered; bridge-only and unconfirmable actions are not", async () => {
+  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
   assert.equal(mc.tools.get("get_menu").annotations.readOnlyHint, true);
   assert.equal(mc.tools.get("add_to_cart").annotations.readOnlyHint, undefined);
 });
 
 test("a read runs and returns JSON text", async () => {
-  SiteWebMCP.register();
+  await SiteWebMCP.register();
   const r = await mc.tools.get("get_menu").execute({});
   assert.deepEqual(JSON.parse(text(r)), { items: ["margherita"] });
   assert.equal(r.isError, undefined);
 });
 
 test("arguments are validated before execute runs", async () => {
-  SiteWebMCP.register();
+  await SiteWebMCP.register();
   const r = await mc.tools.get("add_to_cart").execute({ id: "pineapple" });
   assert.equal(r.isError, true);
   assert.match(text(r), /^Nothing ran/);
@@ -113,7 +120,7 @@ test("arguments are validated before execute runs", async () => {
 
 test("an irreversible action runs only after the page's own confirmation", async () => {
   const asked = [];
-  SiteWebMCP.register({ confirm: async (items) => (asked.push(items), false) });
+  await SiteWebMCP.register({ confirm: async (items) => (asked.push(items), false) });
   const tool = mc.tools.get("place_order");
   assert.equal(tool.annotations.consequentialHint, true);
   let r = await tool.execute({ name: "Sam" });
@@ -121,31 +128,31 @@ test("an irreversible action runs only after the page's own confirmation", async
   assert.match(text(r), /declined/);
   assert.equal(calls.length, 0);
   assert.equal(asked[0][0].origin, "https://pizza.example");
-  SiteWebMCP.register({ confirm: async () => true });
+  await SiteWebMCP.register({ confirm: async () => true });
   r = await mc.tools.get("place_order").execute({ name: "Sam" });
   assert.deepEqual(JSON.parse(text(r)), { ok: true, order: "A1" });
   assert.deepEqual(calls, [["order", { name: "Sam" }]]);
 });
 
 test("a site refusal is a tool error, and a confirm that throws runs nothing", async () => {
-  SiteWebMCP.register({ confirm: async () => { throw new Error("The cart changed."); } });
+  await SiteWebMCP.register({ confirm: async () => { throw new Error("The cart changed."); } });
   const r = await mc.tools.get("place_order").execute({ name: "Sam" });
   assert.equal(r.isError, true);
   assert.match(text(r), /The cart changed/);
   assert.equal(calls.length, 0);
 });
 
-test("provideContext is used when registerTool is missing", () => {
+test("provideContext is used when registerTool is missing", async () => {
   let provided = null;
   setNavigator({ modelContext: { provideContext: (ctx) => (provided = ctx) } });
-  assert.deepEqual(SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
+  assert.deepEqual(await SiteWebMCP.register(), ["get_menu", "add_to_cart", "slow_lookup"]);
   assert.equal(provided.tools.length, 3);
 });
 
 test("window.toolManager gets the spec's shape and wins over modelContext", async () => {
   const tm = new FakeToolManager();
   globalThis.toolManager = tm;
-  assert.deepEqual(SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
+  assert.deepEqual(await SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "add_to_cart", "place_order", "clear_cart", "slow_lookup"]);
   assert.equal(mc.tools.size, 0);
   const order = tm.tools.get("place_order");
   assert.equal(order.naturalLanguageProperties.description, "Place the order.");
@@ -163,8 +170,8 @@ test("registering again withdraws the first set instead of clashing", async () =
   const warn = console.warn;
   console.warn = (...args) => warnings.push(args);
   try {
-    SiteWebMCP.register();
-    SiteWebMCP.register({ confirm: async () => true });
+    await SiteWebMCP.register();
+    await SiteWebMCP.register({ confirm: async () => true });
     await new Promise((resolve) => setTimeout(resolve, 0));
   } finally {
     console.warn = warn;
@@ -175,7 +182,7 @@ test("registering again withdraws the first set instead of clashing", async () =
 
 test("input that is not an object is rejected, not run as {}", async () => {
   const asked = [];
-  SiteWebMCP.register({ confirm: async (items) => (asked.push(items), true) });
+  await SiteWebMCP.register({ confirm: async (items) => (asked.push(items), true) });
   for (const input of ["anything", 42]) {
     const r = await mc.tools.get("clear_cart").execute(input);
     assert.equal(r.isError, true);
@@ -185,8 +192,8 @@ test("input that is not an object is rejected, not run as {}", async () => {
   assert.equal(calls.length, 0);
 });
 
-test("top-level and sly_data actions are not offered", () => {
-  SiteWebMCP.register({ confirm: async () => true });
+test("top-level and sly_data actions are not offered", async () => {
+  await SiteWebMCP.register({ confirm: async () => true });
   assert.equal(mc.tools.has("top_only"), false);
   assert.equal(mc.tools.has("save_card"), false);
   assert.equal(mc.tools.has("partner_read"), false);
@@ -195,7 +202,7 @@ test("top-level and sly_data actions are not offered", () => {
 test("a second call to a running action runs nothing", async () => {
   let release;
   const gate = new Promise((resolve) => (release = resolve));
-  SiteWebMCP.register({ confirm: async () => (await gate, true) });
+  await SiteWebMCP.register({ confirm: async () => (await gate, true) });
   const first = mc.tools.get("place_order").execute({ name: "Sam" });
   const second = await mc.tools.get("place_order").execute({ name: "Kim" });
   assert.equal(second.isError, true);
@@ -206,7 +213,7 @@ test("a second call to a running action runs nothing", async () => {
 });
 
 test("execute gets a request id and signal, and a timeout is an unknown outcome", async () => {
-  SiteWebMCP.register();
+  await SiteWebMCP.register();
   const r = await mc.tools.get("slow_lookup").execute({});
   assert.equal(r.isError, true);
   assert.match(text(r), /^Unknown outcome: the action timed out/);
@@ -214,4 +221,22 @@ test("execute gets a request id and signal, and a timeout is an unknown outcome"
   assert.equal(name, "slow");
   assert.match(context.requestId, /^webmcp:/);
   assert.equal(context.signal.aborted, true);
+});
+
+test("an action missing from the manifest's agentTools is not offered", async () => {
+  manifest.actions.agentTools = ["get_menu", "place_order"];
+  assert.deepEqual(await SiteWebMCP.register({ confirm: async () => true }), ["get_menu", "place_order"]);
+  assert.deepEqual([...mc.tools.keys()], ["get_menu", "place_order"]);
+});
+
+test("without a readable manifest nothing is offered", async () => {
+  manifest = null;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.deepEqual(await SiteWebMCP.register({ confirm: async () => true }), []);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(mc.tools.size, 0);
 });

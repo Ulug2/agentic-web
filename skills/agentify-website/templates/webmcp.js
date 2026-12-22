@@ -15,9 +15,9 @@
 //     in this page's own dialog. WebMCP leaves confirmation to the calling agent, which
 //     this site cannot trust, so the page asks itself. Without a confirm function they are
 //     not offered at all.
-// Only local-only actions are offered, as to the site's own assistant: bridge and
-// top-level actions are not, nor actions that read or write sly_data, whose private
-// values must not reach the browser's agent.
+// Only local-only actions listed in the manifest's actions.agentTools are offered, as to
+// the site's own assistant: bridge and top-level actions are not, nor actions that read or
+// write sly_data, whose private values must not reach the browser's agent.
 // Arguments are checked against each action's inputSchema with the runtime's validator
 // before execute runs, and a refusal or a thrown error is returned as a tool error.
 // execute gets {requestId, signal} and the action's timeoutMs, as in the runtime, and an
@@ -67,15 +67,32 @@ export class SiteWebMCP {
   }
 
   /**
+   * Read the action names the site gives its own assistant.
+   *
+   * :return: actions.agentTools from the agent-manifest.json next to this file.
+   * :raises Error: When the manifest cannot be read.
+   */
+  static async agentTools() {
+    const response = await fetch(new URL("./agent-manifest.json", import.meta.url));
+    if (!response.ok) {
+      throw new Error(`agent-manifest.json: HTTP ${response.status}`);
+    }
+    const manifest = await response.json();
+    return manifest?.actions?.agentTools || [];
+  }
+
+  /**
    * Collect the site's action definitions, as the runtime would receive them.
    *
+   * :param agentTools: The names in the manifest's actions.agentTools.
    * :return: The definitions the page registers for its own assistant.
    */
-  static definitions() {
+  static definitions(agentTools) {
     const definitions = [];
     registerActions({ register: (definition) => definitions.push(definition) });
-    // As for the site's own assistant: local-only actions, and none that carry sly_data.
-    return definitions.filter((d) => (d.availability ?? "local-only") === "local-only"
+    // As for the site's own assistant: listed, local-only actions. None that carry sly_data.
+    return definitions.filter((d) => agentTools.includes(d.name)
+      && (d.availability ?? "local-only") === "local-only"
       && !d.slyData?.reads?.length && !d.slyData?.writes?.length);
   }
 
@@ -190,15 +207,24 @@ export class SiteWebMCP {
    *
    * :param options: {confirm}: the page's confirmation function, such as
    *   AssistantMount.review from site.js. Without it, irreversible actions are not offered.
-   * :return: The names registered, or [] when the browser has no WebMCP.
+   * :return: A promise of the names registered, or of [] when the browser has no WebMCP or
+   *   the manifest cannot be read.
    */
-  static register({ confirm = null } = {}) {
+  static async register({ confirm = null } = {}) {
     const found = SiteWebMCP.context();
     if (!found) {
       return [];
     }
     const mc = found.api;
-    const tools = SiteWebMCP.definitions()
+    let agentTools;
+    try {
+      agentTools = await SiteWebMCP.agentTools();
+    } catch (error) {
+      // Without the list, the site's own assistant gets no actions either.
+      console.warn("WebMCP registration failed", error);
+      return [];
+    }
+    const tools = SiteWebMCP.definitions(agentTools)
       .filter((d) => d.effect !== "irreversible" || typeof confirm === "function")
       .map((d) => SiteWebMCP.tool(d, confirm));
     try {
